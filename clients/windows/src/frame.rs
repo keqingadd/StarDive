@@ -266,6 +266,7 @@ impl Bgra {
         Ok(Bgra { width, height, data })
     }
 
+    #[cfg(test)]
     fn px(&self, x: u32, y: u32) -> &[u8] {
         let i = (y as usize * self.width as usize + x as usize) * 4;
         &self.data[i..i + 4]
@@ -786,26 +787,67 @@ fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
     if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
         return half_size(&src, w, h);
     }
-    let mut data = vec![0u8; w as usize * h as usize * 4];
-    for y in 0..h {
-        let y0 = box_edge(y, src.height, h);
-        let y1 = box_edge(y + 1, src.height, h);
-        for x in 0..w {
-            let x0 = box_edge(x, src.width, w);
-            let x1 = box_edge(x + 1, src.width, w);
-            let mut acc = [0u64; 4];
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    let p = src.px(sx as u32, sy as u32);
-                    for c in 0..4 {
-                        acc[c] += p[c] as u64;
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let src_stride = src.width as usize * 4;
+    let x_edges: Vec<usize> = (0..=w).map(|x| box_edge(x, src.width, w) as usize).collect();
+    let mut data = vec![0u8; w_usize * h_usize * 4];
+    for (y, dst_row) in data.chunks_exact_mut(w_usize * 4).enumerate() {
+        let y0 = box_edge(y as u32, src.height, h) as usize;
+        let y1 = box_edge(y as u32 + 1, src.height, h) as usize;
+        let dy = y1 - y0;
+        for (x, dst_px) in dst_row.chunks_exact_mut(4).enumerate() {
+            let x0 = x_edges[x];
+            let x1 = x_edges[x + 1];
+            let n = dy * (x1 - x0);
+            if n == 1 {
+                let off = y0 * src_stride + x0 * 4;
+                dst_px.copy_from_slice(&src.data[off..off + 4]);
+                continue;
+            }
+            if n <= (u32::MAX / 255) as usize {
+                let mut acc = [0u32; 4];
+                for sy in y0..y1 {
+                    let row = &src.data[sy * src_stride + x0 * 4..sy * src_stride + x1 * 4];
+                    for p in row.chunks_exact(4) {
+                        acc[0] += p[0] as u32;
+                        acc[1] += p[1] as u32;
+                        acc[2] += p[2] as u32;
+                        acc[3] += p[3] as u32;
                     }
                 }
-            }
-            let n = (y1 - y0) * (x1 - x0);
-            let i = (y as usize * w as usize + x as usize) * 4;
-            for c in 0..4 {
-                data[i + c] = (acc[c] / n) as u8;
+                match n {
+                    2 => {
+                        for c in 0..4 {
+                            dst_px[c] = (acc[c] >> 1) as u8;
+                        }
+                    }
+                    4 => {
+                        for c in 0..4 {
+                            dst_px[c] = (acc[c] >> 2) as u8;
+                        }
+                    }
+                    _ => {
+                        let d = n as u32;
+                        for c in 0..4 {
+                            dst_px[c] = (acc[c] / d) as u8;
+                        }
+                    }
+                }
+            } else {
+                let mut acc = [0u64; 4];
+                for sy in y0..y1 {
+                    let row = &src.data[sy * src_stride + x0 * 4..sy * src_stride + x1 * 4];
+                    for p in row.chunks_exact(4) {
+                        for c in 0..4 {
+                            acc[c] += p[c] as u64;
+                        }
+                    }
+                }
+                let d = n as u64;
+                for c in 0..4 {
+                    dst_px[c] = (acc[c] / d) as u8;
+                }
             }
         }
     }
@@ -821,11 +863,13 @@ fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
 pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
     let stride = (src.width as usize * 3).div_ceil(4) * 4;
     let mut out = vec![0u8; stride * src.height as usize];
-    for y in 0..src.height as usize {
-        for x in 0..src.width as usize {
-            let s = (y * src.width as usize + x) * 4;
-            let d = y * stride + x * 3;
-            out[d..d + 3].copy_from_slice(&src.data[s..s + 3]);
+    let src_stride = src.width as usize * 4;
+    let dst_pixels = src.width as usize * 3;
+    for (srow, drow) in src.data.chunks_exact(src_stride).zip(out.chunks_exact_mut(stride)) {
+        for (s, d) in srow.chunks_exact(4).zip(drow[..dst_pixels].chunks_exact_mut(3)) {
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
         }
     }
     (stride as u32, out)
@@ -1812,5 +1856,75 @@ mod tests {
         // Clipped bottom-right corner -> opaque black.
         assert_eq!(img.px(13, 11), &[0, 0, 0, 255]);
         assert_eq!(img.px(9, 11), &[200, 200, 200, 200]);
+    }
+
+    fn reference_resize(src: &Bgra, w: u32, h: u32) -> Bgra {
+        let mut data = vec![0u8; w as usize * h as usize * 4];
+        for y in 0..h {
+            let y0 = box_edge(y, src.height, h);
+            let y1 = box_edge(y + 1, src.height, h);
+            for x in 0..w {
+                let x0 = box_edge(x, src.width, w);
+                let x1 = box_edge(x + 1, src.width, w);
+                let mut acc = [0u64; 4];
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let p = src.px(sx as u32, sy as u32);
+                        for c in 0..4 {
+                            acc[c] += p[c] as u64;
+                        }
+                    }
+                }
+                let n = (y1 - y0) * (x1 - x0);
+                let i = (y as usize * w as usize + x as usize) * 4;
+                for c in 0..4 {
+                    data[i + c] = (acc[c] / n) as u8;
+                }
+            }
+        }
+        Bgra {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+
+    #[test]
+    fn resize_and_to_bgr24_match_reference_bit_for_bit() {
+        for &(sw, sh, dw, dh) in &[
+            (19u32, 13u32, 11u32, 7u32),
+            (40, 30, 20, 15),
+            (100, 75, 67, 50),
+            (63, 111, 37, 65),
+            (13, 9, 13, 9),
+        ] {
+            let mut data = vec![0u8; sw as usize * sh as usize * 4];
+            for (i, b) in data.iter_mut().enumerate() {
+                *b = ((i * 37 + 13) & 0xFF) as u8;
+            }
+            let src = Bgra {
+                width: sw,
+                height: sh,
+                data,
+            };
+            let expected = reference_resize(&src, dw, dh);
+            let got = resize(src.clone(), dw, dh);
+            assert_eq!(got.width, expected.width);
+            assert_eq!(got.height, expected.height);
+            assert_eq!(got.data, expected.data, "resize mismatch for {sw}x{sh}->{dw}x{dh}");
+
+            let (stride, bgr) = to_bgr24(&got);
+            assert_eq!(stride as usize, (dw as usize * 3).div_ceil(4) * 4);
+            for y in 0..dh as usize {
+                for x in 0..dw as usize {
+                    let s = (y * dw as usize + x) * 4;
+                    let d = y * stride as usize + x * 3;
+                    assert_eq!(&bgr[d..d + 3], &got.data[s..s + 3]);
+                }
+                for pad in (dw as usize * 3)..stride as usize {
+                    assert_eq!(bgr[y * stride as usize + pad], 0);
+                }
+            }
+        }
     }
 }
