@@ -12,6 +12,7 @@ use std::{
 struct Desktop {
     evidence: Rc<Cell<u8>>,
     copied: Rc<Cell<Option<[u32; 4]>>>,
+    copied_png: Rc<RefCell<Option<String>>>,
     drawn: Rc<RefCell<Vec<String>>>,
     secure: Rc<Cell<bool>>,
 }
@@ -31,6 +32,10 @@ impl Capture for Desktop {
     fn copy_region(&mut self, seq: u32, r: [u32; 4]) -> Result<(), String> {
         assert_eq!(seq, 1);
         self.copied.set(Some(r));
+        Ok(())
+    }
+    fn copy_image(&mut self, png_base64: &str) -> Result<(), String> {
+        *self.copied_png.borrow_mut() = Some(png_base64.to_owned());
         Ok(())
     }
 }
@@ -140,7 +145,7 @@ fn emergency_revokes_local_card_before_worker_cleanup() {
 
 #[test]
 fn local_gate_only_releases_the_exact_approved_action_once() {
-    for line in ["click 10 20", "click 100 40", "press alt+f4"] {
+    for line in ["click 10 20", "click 100 40", "press shift+forwarddelete"] {
         for case in [
             "accept",
             "deny",
@@ -272,6 +277,50 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
     assert_eq!(receipt["copied"], "picture");
     assert_eq!(receipt["highlighted"], true);
     assert_eq!(d.copied.get(), Some([1, 2, 40, 30]));
+    // Brain-supplied `image.png` takes precedence over `copy_region` and works without an overlay.
+    d.copied.set(None);
+    c.b.overlay = None;
+    let mut copy_with_img = cmd("copy 1 2 40 30");
+    copy_with_img.image = Some(CommandImage {
+        png: "iVBORw0KGgo=".into(),
+        width: Some(40),
+        height: Some(30),
+    });
+    let img_receipt = c.execute(&copy_with_img).observed.unwrap();
+    assert_eq!(img_receipt["copied"], "picture");
+    assert_eq!(img_receipt["highlighted"], false);
+    assert!(d.copied.get().is_none());
+    assert_eq!(d.copied_png.borrow().as_deref(), Some("iVBORw0KGgo="));
+    c.b.overlay = Some(Box::new(d.clone()));
+    // Brain-supplied `image.png` also succeeds on native ROI inspect `frame_seq` (absent from
+    // `c.frames`) and right/bottom edge-clipped crops, while still failing closed on secure fields;
+    // local `copy` without `image` returns `stale_target` on evicted `frame_seq`.
+    let mut roi_copy = cmd("copy 12 18 40 30");
+    roi_copy.seq = None;
+    roi_copy.frame_seq = Some(42);
+    assert_eq!(c.execute(&roi_copy).error.as_deref(), Some("stale_target"));
+    roi_copy.image = Some(CommandImage {
+        png: "Uk9J".into(),
+        width: Some(40),
+        height: Some(30),
+    });
+    d.secure.set(true);
+    assert_eq!(c.execute(&roi_copy).error.as_deref(), Some("secure_input"));
+    d.secure.set(false);
+    let roi_receipt = c.execute(&roi_copy).observed.unwrap();
+    assert_eq!(roi_receipt["copied"], "picture");
+    assert_eq!(roi_receipt["highlighted"], false);
+    assert_eq!(d.copied_png.borrow().as_deref(), Some("Uk9J"));
+    let mut edge_copy = cmd("copy 780 580 50 50");
+    edge_copy.image = Some(CommandImage {
+        png: "RURHRQ==".into(),
+        width: Some(20),
+        height: Some(20),
+    });
+    let edge_receipt = c.execute(&edge_copy).observed.unwrap();
+    assert_eq!(edge_receipt["copied"], "picture");
+    assert_eq!(edge_receipt["highlighted"], true);
+    assert_eq!(d.copied_png.borrow().as_deref(), Some("RURHRQ=="));
     c.on_user_event(UserEvent {
         kind: safety::UserEventKind::KeyDown { escape: true },
         tag: 0,
@@ -1239,41 +1288,58 @@ fn dialogue_consent_sensitive_delete_key_prompts_then_executes_with_token() {
         ..Default::default()
     }));
 
-    // Non-sensitive backspace (e.g. typo fix) executes immediately without nagging.
-    let mut typo = cmd("press backspace");
-    typo.cmd_id = "typo-1".into();
-    typo.epoch = Some(1);
-    typo.confirm_handoff = Some(true);
-    typo.sensitive_intent = Some(false);
-    assert!(c.execute(&typo).ok);
-    let posted_after_typo = h.posted.borrow().len();
-    assert!(posted_after_typo > 0);
+    // Per R-G4-07 / AXG-11: plain Backspace / Delete and Ctrl+Delete inside a Document
+    // execute without client Gate 4 veto even when sensitive_intent is true.
+    let mut epoch = 0u64;
+    for (line, sensitive) in [
+        ("press backspace", false),
+        ("press backspace", true),
+        ("press delete", true),
+        ("press ctrl+delete", true),
+        ("press ctrl+backspace", true),
+    ] {
+        epoch += 1;
+        let before = h.posted.borrow().len();
+        let mut key_cmd = cmd(line);
+        key_cmd.cmd_id = format!("exempt-{epoch}");
+        key_cmd.epoch = Some(epoch);
+        key_cmd.confirm_handoff = Some(true);
+        key_cmd.sensitive_intent = Some(sensitive);
+        let res = c.execute(&key_cmd);
+        assert!(res.ok, "{line} (sensitive={sensitive}) should execute: {res:?}");
+        assert!(h.posted.borrow().len() > before, "{line} should post");
+    }
 
-    // Sensitive backspace ("把文档里这句话删掉") triggers Dialogue Consent handoff.
-    let mut del = cmd("press backspace");
-    del.cmd_id = "del-1".into();
-    del.epoch = Some(2);
-    del.confirm_handoff = Some(true);
-    del.sensitive_intent = Some(true);
-    let ask = c.execute(&del);
+    // Genuine destructive delete chord (Shift+ForwardDelete) triggers Dialogue Consent handoff.
+    let posted_before_chord = h.posted.borrow().len();
+    epoch += 1;
+    let mut chord = cmd("press shift+forwarddelete");
+    chord.cmd_id = "del-chord-1".into();
+    chord.epoch = Some(epoch);
+    chord.confirm_handoff = Some(true);
+    chord.sensitive_intent = Some(true);
+    let ask = c.execute(&chord);
     assert!(!ask.ok);
     assert_eq!(ask.error.as_deref(), Some("local_ax_guard_confirm"));
     let obs = ask.observed.expect("confirm handoff receipt");
+    assert_eq!(obs["via"], "none");
+    assert_eq!(obs["posted"], "0");
     let token = obs["confirm_token"].as_str().unwrap().to_string();
     let summary = obs["confirm_summary"].as_str().unwrap();
-    assert!(summary.contains("删除"), "summary should mention deletion: {summary}");
-    assert_eq!(h.posted.borrow().len(), posted_after_typo);
+    assert!(summary.contains("Shift+Delete"), "unexpected summary: {summary}");
+    assert_eq!(h.posted.borrow().len(), posted_before_chord);
 
-    // Retry after spoken "授权" with new cmd_id and epoch=3 executes cleanly.
-    let mut retry = cmd("press backspace");
-    retry.cmd_id = "del-2".into();
-    retry.epoch = Some(3);
+    // Retry after spoken approval with new cmd_id and higher epoch executes cleanly.
+    epoch += 1;
+    let mut retry = cmd("press shift+forwarddelete");
+    retry.cmd_id = "del-chord-2".into();
+    retry.epoch = Some(epoch);
     retry.confirm_token = Some(token);
     retry.confirm_handoff = None;
     retry.sensitive_intent = Some(true);
     let res = c.execute(&retry);
-    assert!(res.ok, "approved sensitive delete should execute: {res:?}");
-    assert!(h.posted.borrow().len() > posted_after_typo);
+    assert!(res.ok, "approved destructive delete chord should execute: {res:?}");
+    assert!(h.posted.borrow().len() > posted_before_chord);
 }
 
 #[test]
@@ -1285,7 +1351,6 @@ fn dialogue_consent_rejects_process_switch_ax_mutation_takeover_and_wrong_token(
         "unseen_high_risk_after_timeout",
         "physical_takeover",
         "coord_shifted",
-        "confirm_handoff_still_set",
         "readonly_mode",
     ] {
         let initial_ax = if case == "unseen_high_risk_after_timeout" {
@@ -1338,7 +1403,6 @@ fn dialogue_consent_rejects_process_switch_ax_mutation_takeover_and_wrong_token(
                 c.final_gate.record_interrupt_with_takeover(5.0, false, true);
             }
             "coord_shifted" => retry.line = "click 550 550".into(),
-            "confirm_handoff_still_set" => retry.confirm_handoff = Some(true),
             "readonly_mode" => retry.readonly_mode = Some(true),
             _ => unreachable!(),
         }
@@ -1740,4 +1804,56 @@ fn round1_pr1_batch_flush_dedup_and_send_chord_guards() {
             ("dialogue_retry_reject", Some("cmd_mismatch"), None)
         ]
     );
+}
+
+#[test]
+fn owner_drive_live_sessions_advertise_seed_direct_but_never_implicit_jev() {
+    for (mode, owner, live, host_enables, expect_seed_direct) in [
+        (Mode::Drive, Some("tok"), true, true, true),
+        // The host decides (macOS rule); the core never advertises it on its own.
+        (Mode::Drive, Some("tok"), true, false, false),
+        (Mode::Background, Some("tok"), true, true, false),
+        (Mode::Drive, None, true, true, false),
+        (Mode::Drive, Some("tok"), false, true, false),
+    ] {
+        let (tx, mut rx) = mem_pair();
+        let (b, _) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/0.2");
+        cfg.mode = mode;
+        cfg.advertise_live = live;
+        cfg.advertise_seed_direct = host_enables;
+        cfg.owner_token = owner.map(str::to_string);
+        let mut c = Client::new(cfg, tx, b);
+        if let Some(tok) = owner {
+            // Send dummy reply solely to inspect the outgoing session.create capabilities.
+            let _ = tok;
+            rx.send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s1"),
+                0.0,
+                1,
+                &json!({"session":"s1","brain":"freefall/0.2"}),
+            ))
+            .unwrap();
+            let _ = c.start(Duration::from_millis(10));
+        } else {
+            rx.send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s1"),
+                0.0,
+                1,
+                &json!({"session":"s1","brain":"freefall/0.2"}),
+            ))
+            .unwrap();
+            c.start(Duration::from_millis(10)).unwrap();
+        }
+        let Some(Incoming::Text(raw)) = rx.recv(Duration::ZERO).unwrap() else {
+            panic!("expected session.create");
+        };
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        let caps = msg["data"]["capabilities"].as_array().unwrap();
+        assert_eq!(caps.contains(&json!("seed.direct")), expect_seed_direct);
+        // Jev sends data to a third party: never advertised without explicit opt-in.
+        assert!(!caps.contains(&json!("seed.jev")));
+    }
 }

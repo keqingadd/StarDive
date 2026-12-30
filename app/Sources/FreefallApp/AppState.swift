@@ -264,7 +264,10 @@ final class AppState: ObservableObject {
     @Published var brainURL: String {
         didSet {
             if brainURL != oldValue { endDoubaoLive() }
-            if edition == .openSource { defaults.set(brainURL, forKey: "brainURL") }
+            if edition == .openSource {
+                defaults.set(brainURL, forKey: "brainURL")
+                sealEndpoints()
+            }
         }
     }
     // An account switch would hide the only settings control for a running
@@ -305,7 +308,10 @@ final class AppState: ObservableObject {
     /// Custom base URL for local OpenAI-compatible servers (Ollama, llama-server, LM Studio, vLLM).
     /// Empty falls back to FREEFALL_OLLAMA_BASE_URL / ~/.config/stardive/config.toml / http://127.0.0.1:11434/v1.
     @Published var localModelBaseURL: String {
-        didSet { defaults.set(localModelBaseURL, forKey: "localModelBaseURL") }
+        didSet {
+            defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
+            sealEndpoints()
+        }
     }
     /// Per-vendor custom base URL overrides configured in the open-source UI
     /// (keyed by brain vendor, e.g. "openai", "ark", "bailian", "deepseek", "openai-compatible").
@@ -314,6 +320,7 @@ final class AppState: ObservableObject {
         didSet {
             if edition == .openSource {
                 defaults.set(customBaseURLs, forKey: "customBaseURLs")
+                sealEndpoints()
             }
         }
     }
@@ -327,6 +334,13 @@ final class AppState: ObservableObject {
     var pickingFirstModel = false
     /// Ask before spending money or deleting in local Mac user tasks.
     @Published var confirmRisky: Bool { didSet { defaults.set(confirmRisky, forKey: "confirmRisky"); captureChanged(oldValue != confirmRisky) } }
+    /// Opt-in local MCP / CLI external control channel for the app-managed brain (off by default).
+    @Published var externalControlEnabled: Bool {
+        didSet {
+            defaults.set(externalControlEnabled, forKey: "externalControlEnabled")
+            if oldValue != externalControlEnabled { brainSettingsChanged() }
+        }
+    }
     @Published var countdown: Int {
         didSet {
             let clamped = min(10, max(1, countdown))
@@ -447,7 +461,9 @@ final class AppState: ObservableObject {
     }
     /// Live was asked for, but its company is not accepted yet: the
     /// disclosure names it, and accepting turns Live on.
-    @Published var wantsLive = false
+    @Published var wantsLive = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     /// Who receives data right now (with the Live model while Live is on or asked for).
     var recipientNames: String {
         let recipients = shownRecipients
@@ -510,7 +526,10 @@ final class AppState: ObservableObject {
     @Published var autoStartBrain: Bool {
         didSet {
             if autoStartBrain != oldValue { endDoubaoLive() }
-            if edition == .openSource { defaults.set(autoStartBrain, forKey: "autoStartBrain") }
+            if edition == .openSource {
+                defaults.set(autoStartBrain, forKey: "autoStartBrain")
+                sealEndpoints()
+            }
         }
     }
     /// Settings > Startup: check GitHub for a signed newer release once a day.
@@ -764,18 +783,21 @@ final class AppState: ObservableObject {
                 cancelLiveStart()
                 replay.disconnected()
             }
+            flushPendingTaskTokenLimitApply()
         }
     }
     @Published var label: BuddyState = .idle {
         didSet {
             if menuBarActivity.isActive { cancelLiveStart() }
             refreshIdleSilenceTimer()
+            flushPendingTaskTokenLimitApply()
         }
     }
     @Published var tasks: [TaskRecord] = [] {
         didSet {
             if awaitingLiveStart && current != nil { cancelLiveStart() }
             refreshIdleSilenceTimer()
+            flushPendingTaskTokenLimitApply()
         }
     }
     private var editedWhilePending = false
@@ -785,12 +807,15 @@ final class AppState: ObservableObject {
             if !pendingText.isEmpty && draft != oldValue { editedWhilePending = true }
         }
     }
-    @Published var listening = false
+    @Published var listening = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     private var answerOwnedQuestion = false
     @Published var turnProgress: TurnProgress = .idle {
         didSet {
             if turnProgress != .question { answerOwnedQuestion = false }
             refreshIdleSilenceTimer()
+            flushPendingTaskTokenLimitApply()
         }
     }
     var progressTimer: DispatchWorkItem?
@@ -802,6 +827,7 @@ final class AppState: ObservableObject {
             session?.confirmCountdown = confirmationWait
             if live { pausedByIdleSilence = false }
             refreshIdleSilenceTimer()
+            flushPendingTaskTokenLimitApply()
         }
     }
     @Published var liveDetail: String?
@@ -953,6 +979,75 @@ final class AppState: ObservableObject {
         [0, 1, 3, 5, 10].contains(raw) ? raw : defaultIdlePauseMinutes
     }
 
+    static let defaultTaskTokenLimit = 0
+    static let validTaskTokenLimits: [Int] = [0, 1_000_000, 2_000_000, 5_000_000]
+    static var taskTokenLimitOptions: [(tokens: Int, title: String)] {
+        [
+            (0, tr("无限制（默认）", "Unlimited (default)")),
+            (1_000_000, tr("100 万 Token", "1M tokens")),
+            (2_000_000, tr("200 万 Token", "2M tokens")),
+            (5_000_000, tr("500 万 Token", "5M tokens")),
+        ]
+    }
+
+    static func isValidTaskTokenLimit(_ raw: Int) -> Bool {
+        validTaskTokenLimits.contains(raw)
+    }
+
+    static func normalizedTaskTokenLimit(_ raw: Int) -> Int {
+        isValidTaskTokenLimit(raw) ? raw : defaultTaskTokenLimit
+    }
+
+    private var pendingTaskTokenLimitApply = false
+    private var taskTokenLimitFlushSuppressionDepth = 0
+    private var lastCommittedTaskTokenLimit: Int
+
+    var showsTaskTokenLimitSetting: Bool {
+        edition == .official || usesStarDive
+    }
+
+    private var isPendingLiveConfirmation: Bool {
+        if case .pending = liveConfirmation { return true }
+        return false
+    }
+
+    var canApplyTaskTokenLimitNow: Bool {
+        !hasActiveTask
+            && turnProgress != .question
+            && !listening
+            && !live
+            && !wantsLive
+            && !awaitingLiveStart
+            && !isPendingLiveConfirmation
+            && !hasDrainingLiveSession
+            && session?.hasDrainingLive != true
+    }
+
+    func flushPendingTaskTokenLimitApply() {
+        guard taskTokenLimitFlushSuppressionDepth == 0, pendingTaskTokenLimitApply, canApplyTaskTokenLimitNow else { return }
+        pendingTaskTokenLimitApply = false
+        applyBrainSettings()
+    }
+
+    @Published var taskTokenLimit: Int {
+        didSet {
+            let normalized = Self.normalizedTaskTokenLimit(taskTokenLimit)
+            if taskTokenLimit != normalized {
+                taskTokenLimit = normalized
+                return
+            }
+            guard taskTokenLimit != lastCommittedTaskTokenLimit else { return }
+            lastCommittedTaskTokenLimit = taskTokenLimit
+            defaults.set(taskTokenLimit, forKey: "taskTokenLimit")
+            if canApplyTaskTokenLimitNow {
+                pendingTaskTokenLimitApply = false
+                applyBrainSettings()
+            } else {
+                pendingTaskTokenLimitApply = true
+            }
+        }
+    }
+
     @Published var idlePauseMinutes: Int {
         didSet {
             let normalized = Self.normalizedIdlePauseMinutes(idlePauseMinutes)
@@ -1048,19 +1143,26 @@ final class AppState: ObservableObject {
     }
 
     /// Mac is entering sleep, display sleep, screen lock, or fast-user-switch:
-    /// pause any active or pending listening session immediately so no mic or
-    /// realtime connection stays open while unattended, and require explicit
-    /// user resume after wake/unlock.
+    /// pause any active or pending listening session and stop any active task
+    /// immediately so no mic, realtime connection, or automation keeps running
+    /// while unattended, and require explicit user resume after wake/unlock.
     func handleSystemSleep() {
         if listening { discardListening() }
-        if live || awaitingLiveStart || wantsLive || session?.hasDrainingLive == true {
+        let hadLive = live || awaitingLiveStart || wantsLive || session?.hasDrainingLive == true
+        if hadLive {
             pauseListening(keepTask: false)
+            if let decision = pendingDecision { decline(decision) }
+            pendingText.removeAll()
+        } else if hasActiveTask || firstLook || demo == .running {
+            stop()
         }
     }
 
     // Ephemeral feedback for Live actions without a task in Recent. Never retain the prompt text.
     private enum LiveConfirmation: Equatable { case pending(String), unconfirmed }
-    @Published private var liveConfirmation: LiveConfirmation?
+    @Published private var liveConfirmation: LiveConfirmation? {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
 
     var liveConfirmationNote: String? {
         guard live, status == .connected, current == nil, !answerIsProblem,
@@ -1205,7 +1307,12 @@ final class AppState: ObservableObject {
     @Published var liveReady = false {
         didSet { refreshIdleSilenceTimer(forceReset: liveReady) }
     }
-    @Published private(set) var drainingLiveTask = false
+    @Published private(set) var drainingLiveTask = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
+    @Published private(set) var hasDrainingLiveSession = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     @Published var micBars: Int?
     @Published var barDetail = ""
     @Published var settingsPane: SettingsView.Pane? = .general
@@ -1240,13 +1347,39 @@ final class AppState: ObservableObject {
         barDetail = ""
         connect()
     }
-    @Published private(set) var pendingDecision: BuddyModel.Confirm?
+    @Published private(set) var pendingDecision: BuddyModel.Confirm? {
+        didSet {
+            if oldValue?.id != pendingDecision?.id || oldValue?.start != pendingDecision?.start {
+                confirmDraft = ""
+                confirmInputHint = nil
+            }
+            flushPendingTaskTokenLimitApply()
+        }
+    }
+    @Published var confirmDraft = ""
+    @Published var confirmInputHint: String? = nil
     private var confirmObservation: AnyCancellable?
 
     func decline(_ displayed: BuddyModel.Confirm) {
         guard let current = overlay.model.confirm, current.id == displayed.id,
               current.start == displayed.start else { return }
         overlay.model.answerConfirm(false)
+    }
+
+    @discardableResult
+    func submitConfirmReply(_ text: String) -> BuddyModel.ConfirmTextOutcome {
+        let outcome = overlay.model.answerConfirmText(text)
+        switch outcome {
+        case .approved, .declined:
+            confirmDraft = ""
+            confirmInputHint = nil
+        case .unrecognized:
+            confirmDraft = ""
+            confirmInputHint = tr("请输入「同意」确认，或「取消」拒绝", "Type \"yes\" to approve or \"cancel\" to decline")
+        case .settling:
+            break
+        }
+        return outcome
     }
 
     var canStop: Bool {
@@ -1260,7 +1393,10 @@ final class AppState: ObservableObject {
 
     // A task label alone never authorizes an action.
     var decisionHint: String {
-        tr("等你回答", "Waiting for your answer")
+        if pendingDecision?.voice == true {
+            return tr("请说「同意」或点键盘输入回复", "Say \"yes\" or type a reply")
+        }
+        return tr("请输入「同意」确认，或「取消」拒绝", "Type \"yes\" to approve or \"cancel\" to decline")
     }
 
     func useReplyAsDraft() {
@@ -1495,6 +1631,7 @@ final class AppState: ObservableObject {
                 pendingTicket = UUID()
                 editedWhilePending = false
             } else { cancelLiveStart() }
+            flushPendingTaskTokenLimitApply()
         }
     }
     var session: ClientSession? {
@@ -1515,7 +1652,11 @@ final class AppState: ObservableObject {
                 }
             }
             if oldValue !== session, oldValue != nil { replay.disconnected() }
-            if oldValue !== session && drainingLiveTask { drainingLiveTask = false }
+            if oldValue !== session {
+                if drainingLiveTask { drainingLiveTask = false }
+                let drainingNow = session?.hasDrainingLive == true
+                if hasDrainingLiveSession != drainingNow { hasDrainingLiveSession = drainingNow }
+            }
             if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
             if oldValue !== session, live, usesStarDive {
                 // Keep a cold start's first words. A replacement session gets
@@ -1525,6 +1666,7 @@ final class AppState: ObservableObject {
                     audioWatchLock.withLock { qwenOpeningAudio = Data() }
                 }
             }
+            flushPendingTaskTokenLimitApply()
         }
     }
     var clientLogs: ClientLogStore = .shared
@@ -1574,15 +1716,56 @@ final class AppState: ObservableObject {
     static let noAudioWarning = tr("未收到麦克风音频", "No microphone audio")
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
-    var brainSession: String?
+    var brainSession: String? {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
+
+    private static var isRunningUnderTests: Bool {
+        let env = ProcessInfo.processInfo.environment
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["FREEFALL_KEYCHAIN_SERVICE"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    private var endpointIntegrityKeyProvider: (() -> Data?)?
+
+    private func sealEndpoints() {
+        guard edition == .openSource, let key = endpointIntegrityKeyProvider?() else { return }
+        let sig = EndpointIntegrity.seal(
+            brainURL: brainURL,
+            localModelBaseURL: localModelBaseURL,
+            customBaseURLs: customBaseURLs,
+            autoStartBrain: autoStartBrain,
+            key: key
+        )
+        defaults.set(sig, forKey: EndpointIntegrity.defaultsKey)
+    }
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
-         mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current) {
+         mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current,
+         endpointIntegrityKey: (() -> Data?)? = nil,
+         endpointIntegrityKeyWithOrigin: (() -> KeychainStore.EndpointIntegrityKeyResult?)? = nil) {
         self.defaults = store
         self.edition = edition
         self.brain = BrainProcess(edition: edition)
+        if store === UserDefaults.standard {
+            self.brain.readAppSecrets = {
+                AppState.readAppOwnedKeychainSecrets()
+            }
+        }
+        let resolvedKeyWithOrigin: (() -> KeychainStore.EndpointIntegrityKeyResult?)?
+        if let withOrigin = endpointIntegrityKeyWithOrigin {
+            resolvedKeyWithOrigin = withOrigin
+        } else if let plain = endpointIntegrityKey {
+            resolvedKeyWithOrigin = { plain().map { KeychainStore.EndpointIntegrityKeyResult(key: $0, createdFresh: false) } }
+        } else if store === UserDefaults.standard && !Self.isRunningUnderTests {
+            resolvedKeyWithOrigin = { KeychainStore.ensureEndpointIntegrityKeyWithOrigin() }
+        } else {
+            resolvedKeyWithOrigin = nil
+        }
+        self.endpointIntegrityKeyProvider = resolvedKeyWithOrigin.map { provider in { provider()?.key } }
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
@@ -1601,12 +1784,61 @@ final class AppState: ObservableObject {
             companion = CompanionSettings.load(from: d)
         }
         mode = InputMode.fromPersisted(d.string(forKey: "mode"))
-        brainURL = edition == .official ? StarDive.defaultBrainURL
+        var loadedBrainURL = edition == .official ? StarDive.defaultBrainURL
             : (d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL)
-        localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
-        customBaseURLs = edition == .openSource
+        var loadedLocalModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
+        var loadedCustomBaseURLs = edition == .openSource
             ? ((d.dictionary(forKey: "customBaseURLs") as? [String: String]) ?? [:])
             : [:]
+        var loadedAutoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
+        var endpointTamperReset = false
+        if edition == .openSource, let keyResult = resolvedKeyWithOrigin?() {
+            let integrityKey = keyResult.key
+            let storedSig = d.string(forKey: EndpointIntegrity.defaultsKey)
+            let valid = EndpointIntegrity.verify(
+                signature: storedSig,
+                brainURL: loadedBrainURL,
+                localModelBaseURL: loadedLocalModelBaseURL,
+                customBaseURLs: loadedCustomBaseURLs,
+                autoStartBrain: loadedAutoStartBrain,
+                key: integrityKey
+            )
+            if !valid {
+                let hasSig = storedSig != nil
+                let hasNonDefault = EndpointIntegrity.hasNonDefaultEndpoints(
+                    brainURL: loadedBrainURL,
+                    localModelBaseURL: loadedLocalModelBaseURL,
+                    customBaseURLs: loadedCustomBaseURLs,
+                    autoStartBrain: loadedAutoStartBrain
+                )
+                // First-launch migration from a pre-HMAC release: neither the signature
+                // nor the Keychain integrity key existed before this launch, so silently
+                // trust and seal the user's existing custom endpoints without resetting them.
+                let isLegacyFirstUpgrade = !hasSig && keyResult.createdFresh
+                if !isLegacyFirstUpgrade && (hasSig || hasNonDefault) {
+                    loadedBrainURL = StarDive.defaultBrainURL
+                    loadedLocalModelBaseURL = ""
+                    loadedCustomBaseURLs = [:]
+                    loadedAutoStartBrain = true
+                    d.set(loadedBrainURL, forKey: "brainURL")
+                    d.set(loadedLocalModelBaseURL, forKey: "localModelBaseURL")
+                    d.set(loadedCustomBaseURLs, forKey: "customBaseURLs")
+                    d.set(loadedAutoStartBrain, forKey: "autoStartBrain")
+                    endpointTamperReset = true
+                }
+                let sealed = EndpointIntegrity.seal(
+                    brainURL: loadedBrainURL,
+                    localModelBaseURL: loadedLocalModelBaseURL,
+                    customBaseURLs: loadedCustomBaseURLs,
+                    autoStartBrain: loadedAutoStartBrain,
+                    key: integrityKey
+                )
+                d.set(sealed, forKey: EndpointIntegrity.defaultsKey)
+            }
+        }
+        brainURL = loadedBrainURL
+        localModelBaseURL = loadedLocalModelBaseURL
+        customBaseURLs = loadedCustomBaseURLs
         let initialProvider: String
         if edition == .official {
             // Both apps can share a preferences domain. Keep the source build's
@@ -1653,6 +1885,7 @@ final class AppState: ObservableObject {
         }
         storedProviderName = initialProvider
         confirmRisky = d.object(forKey: "confirmRisky") as? Bool ?? true
+        externalControlEnabled = d.bool(forKey: "externalControlEnabled")
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
         countdown = min(10, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
@@ -1679,12 +1912,26 @@ final class AppState: ObservableObject {
         idlePauseMinutes = d.object(forKey: "idlePauseMinutes") != nil
             ? Self.normalizedIdlePauseMinutes(d.integer(forKey: "idlePauseMinutes"))
             : Self.defaultIdlePauseMinutes
+        let initialTaskTokenLimit: Int
+        if d.object(forKey: "taskTokenLimit") != nil {
+            let storedLimit = d.integer(forKey: "taskTokenLimit")
+            if Self.isValidTaskTokenLimit(storedLimit) {
+                initialTaskTokenLimit = storedLimit
+            } else {
+                d.removeObject(forKey: "taskTokenLimit")
+                initialTaskTokenLimit = Self.defaultTaskTokenLimit
+            }
+        } else {
+            initialTaskTokenLimit = Self.defaultTaskTokenLimit
+        }
+        taskTokenLimit = initialTaskTokenLimit
+        lastCommittedTaskTokenLimit = initialTaskTokenLimit
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         stardiveForArk = d.bool(forKey: "stardiveForArk")
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
         seedRealtime = edition.allows(providerName: Doubao.name) ? d.bool(forKey: "seedRealtime") : false
         doubaoLive = d.object(forKey: "doubaoLive") as? Bool ?? (initialProvider == RaixisAccount.providerName)
-        autoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
+        autoStartBrain = loadedAutoStartBrain
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = edition == .official ? false : d.bool(forKey: "voiceLocal")
         voiceLanguage = edition == .official ? "" : (d.string(forKey: "voiceLanguage") ?? "")
@@ -1707,6 +1954,12 @@ final class AppState: ObservableObject {
             d.removeObject(forKey: "disclosureAccepted")
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
+        if endpointTamperReset {
+            brainNote = tr(
+                "检测到服务端点配置异常，已重置为本机默认地址。如确需使用自定义服务，请在「\(BrainLaunch.serviceSettingsPath)」重新填写。",
+                "Endpoint settings could not be verified and were reset to local defaults. Re-enter any custom address in \(BrainLaunch.serviceSettingsPath)."
+            )
+        }
         // Follow decisions only, without refreshing every window at pointer frame rate.
         confirmObservation = overlay.model.$confirm.removeDuplicates()
             .sink { [weak self] decision in
@@ -1749,8 +2002,10 @@ final class AppState: ObservableObject {
         let local = edition == .official ? false : voiceLocal
         let model = edition == .official ? "" : speechModel
         let language = edition == .official ? "" : voiceLanguage
-        let args = BrainLaunch.Voice(local: local, language: language, model: model).serveArguments
-        return (selfTestDemo || firstLook) ? args + ["--self-test"] : args
+        var args = BrainLaunch.Voice(local: local, language: language, model: model).serveArguments
+        if externalControlEnabled { args.append("--external-control") }
+        if selfTestDemo || firstLook { args.append("--self-test") }
+        return args
     }
 
     /// What the connected brain says about its speech-to-text
@@ -1800,7 +2055,8 @@ final class AppState: ObservableObject {
                               localBaseURL: singlePlatform ? nil : localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: singlePlatform ? nil : deciderSpec,
                               brainSpecs: brainReportsSpecs + (includeLive && usesJev ? jevRecipients : []),
-                              baseURL: { self.brainBaseURL(vendor: $0) })
+                              baseURL: { self.brainBaseURL(vendor: $0) },
+                              brainURL: edition == .openSource ? brainURL : nil)
     }
 
     /// Raw custom base URL stored in UI settings for `providerName` (open-source edition only).
@@ -1874,6 +2130,10 @@ final class AppState: ObservableObject {
         if let uid = resolvedMicrophone?.uid, !uid.isEmpty { env["FREEFALL_MIC_UID"] = uid }
         if usesHostedJev { env["FREEFALL_JEV_GATEWAY"] = "raixis" }
         if selectedLiveProvider == LiveProviders.qwenDirect { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
+        if taskTokenLimit != Self.defaultTaskTokenLimit
+            || (defaults.object(forKey: "taskTokenLimit") != nil && Self.isValidTaskTokenLimit(defaults.integer(forKey: "taskTokenLimit"))) {
+            env["FREEFALL_LIVE_MAX_TOKENS"] = String(taskTokenLimit)
+        }
         if edition == .openSource {
             var appVendors: [String] = []
             if provider == "Local", let url = configuredLocalModelBaseURL {
@@ -2048,6 +2308,16 @@ final class AppState: ObservableObject {
     func acceptDisclosure(connectIfNeeded: Bool = true) {
         let wanted = needsDisclosure  // something tried to connect before
         let liveWanted = wantsLive
+        let deferFlush = liveWanted && connectIfNeeded
+        if deferFlush { taskTokenLimitFlushSuppressionDepth += 1 }
+        defer {
+            if deferFlush {
+                taskTokenLimitFlushSuppressionDepth -= 1
+                if taskTokenLimitFlushSuppressionDepth == 0 {
+                    flushPendingTaskTokenLimitApply()
+                }
+            }
+        }
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
@@ -2240,6 +2510,17 @@ final class AppState: ObservableObject {
                            "The first look needs StarDive to start its own service on this Mac (\(BrainLaunch.serviceSettingsPath))."))
             return
         }
+        if autoStartBrain && BrainLaunch.localEndpoint(url.absoluteString) == nil {
+            let why = tr(
+                "已开启「自动启动本机服务」，不允许直接连接远程地址。请关闭该开关或改回本机地址（\(BrainLaunch.serviceSettingsPath)）。",
+                "Cannot connect to a remote server while automatic local service startup is enabled. Turn it off or restore a local address in \(BrainLaunch.serviceSettingsPath)."
+            )
+            status = .unreachable(why)
+            brainNote = why
+            failPending(why)
+            endLiveWithoutSession()
+            return
+        }
         status = .connecting
         guard autoStartBrain, BrainLaunch.localEndpoint(url.absoluteString) != nil else {
             brainNote = brain.running ? nil : externalBrainNote  // keys are never pushed to a brain we did not start
@@ -2305,6 +2586,7 @@ final class AppState: ObservableObject {
 
     /// A key or the model changed: restart the brain we started so it picks them up.
     func brainSettingsChanged() {
+        pendingTaskTokenLimitApply = false
         endDoubaoLive()
         // Before the consent (a brain left from the first look), never connect:
         // connect() would ask for the disclosure, and accepting it would start
@@ -2400,8 +2682,9 @@ final class AppState: ObservableObject {
             // Only the brain this app started, at the address it bound.
             cfg.brainURL = own.url
             cfg.ownerToken = own.token
-        } else if edition == .official || (autoStartBrain && BrainLaunch.localEndpoint(url.absoluteString) != nil) {
-            // Managed connections must never fall back to an unverified service.
+        } else if edition == .official || autoStartBrain {
+            // Managed connections (official builds or auto-start local service)
+            // must never fall back to an unverified local or remote service.
             let why = BrainLaunch.ownBrainMissingNote
             brainNote = why
             status = .unreachable(why)
@@ -2628,6 +2911,16 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s, case .closing = self.replay else { return }
             self.replay.stop(waitForReply: false)
         }
+        let drainingLiveNow = s.hasDrainingLive
+        if hasDrainingLiveSession != drainingLiveNow {
+            hasDrainingLiveSession = drainingLiveNow
+        }
+        s.events.drainingLiveChanged = { [weak self, weak s] active in
+            guard let self, let s, self.session === s else { return }
+            if self.hasDrainingLiveSession != active {
+                self.hasDrainingLiveSession = active
+            }
+        }
         s.events.drainingTaskChanged = { [weak self, weak s] active in
             guard let self, let s, self.session === s else { return }
             if self.drainingLiveTask != active {
@@ -2708,6 +3001,7 @@ final class AppState: ObservableObject {
                 self.progress(.idle)
                 if self.answer == nil { self.showProblem(Self.localizeLiveError(reason), pane: .models) }
             }
+            self.flushPendingTaskTokenLimitApply()
         }
         var writtenTask: String?
         s.events.overlayMark = { [weak self, weak s] mark in
@@ -2823,8 +3117,8 @@ final class AppState: ObservableObject {
             self.label = BuddyState(label: l.label)
             switch self.label {
             case .paused: self.progress(.idle)
-            case .thinking where self.turnProgress != .failedStep: self.progress(.thinking)
-            case .working where self.turnProgress != .failedStep: self.progress(.working)
+            case .thinking: self.progress(.thinking)
+            case .working: self.progress(.working)
             case .listening, .idle:
                 if !self.drainingLiveTask && (self.turnProgress == .working || self.turnProgress == .thinking || self.turnProgress == .waiting) {
                     self.progress(.idle)
@@ -3475,7 +3769,9 @@ final class AppState: ObservableObject {
 
     // Only an explicit island invocation can arm this. A new connection,
     // disclosure or user action must never inherit permission to start audio.
-    @Published private var liveStartDeadline: TimeInterval?
+    @Published private var liveStartDeadline: TimeInterval? {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     var awaitingLiveStart: Bool { liveStartDeadline != nil }
     private var liveStartTimeout: DispatchWorkItem?
 
@@ -3736,9 +4032,17 @@ final class AppState: ObservableObject {
             if notify { session?.stopLive(keepTask: false) }
             if label == .working || label == .thinking { label = .paused }
             progress(.idle)
+            flushPendingTaskTokenLimitApply()
             return
         }
         let preserveTask = keepTask && hasActiveTask
+        taskTokenLimitFlushSuppressionDepth += 1
+        defer {
+            taskTokenLimitFlushSuppressionDepth -= 1
+            if taskTokenLimitFlushSuppressionDepth == 0 {
+                flushPendingTaskTokenLimitApply()
+            }
+        }
         voiceRetry?.cancel()
         voiceRetry = nil
         voiceRetryCount = 0
@@ -4184,9 +4488,7 @@ final class AppState: ObservableObject {
             let result = !out.ok ? "执行失败" : "客户端已回执"
             run.archive.event("action", detail: "\(label) · \(result)")
         }
-        if !out.ok {
-            progress(.failedStep)
-        } else if turnProgress == .working {
+        if turnProgress == .working {
             progress(current == nil ? .idle : .thinking)
         }
         var s = Step.executed(c, out)
@@ -4479,6 +4781,43 @@ final class AppState: ObservableObject {
 
     /// Runs a `stardive` CLI subcommand asynchronously using the bundled or installed brain Python.
     /// Returns a cancel closure that terminates the subprocess cleanly.
+    private static let keychainMigrationLock = NSLock()
+    private static var migratedKeychainAccounts: Set<String> = []
+
+    static var raixisSessionAccount: String {
+        RaixisAccount.testGateway ? "RAIXIS_TEST_SESSION" : "RAIXIS_SESSION"
+    }
+
+    static func readMigratedKeychainAccount(_ account: String) -> String? {
+        let needsMigrate = keychainMigrationLock.withLock {
+            migratedKeychainAccounts.insert(account).inserted
+        }
+        return needsMigrate
+            ? KeychainStore.migrateToAppOwnedACL(account: account)
+            : KeychainStore.read(account: account)
+    }
+
+    static func readAppOwnedKeychainSecrets() -> (raixisSession: String?, memoryKey: String?) {
+        let session = readMigratedKeychainAccount(raixisSessionAccount)
+        let needsMemMigrate = keychainMigrationLock.withLock {
+            migratedKeychainAccounts.insert(KeychainStore.memoryKeyAccount).inserted
+        }
+        let memoryKey = KeychainStore.ensureMemoryKey(migrate: needsMemMigrate)
+        return (session, memoryKey)
+    }
+
+    static func consumeAppOwnedSession(from stdout: Data, save: (String) -> Void) -> Data {
+        guard !stdout.isEmpty,
+              var obj = (try? JSONSerialization.jsonObject(with: stdout)) as? [String: Any],
+              let encoded = obj.removeValue(forKey: "_raixis_session") as? String
+        else { return stdout }
+        let clean = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty {
+            save(clean)
+        }
+        return (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? stdout
+    }
+
     static func runBrainTool(arguments: [String], stdin: Data? = nil, timeout: TimeInterval,
                              done: @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void {
         let cmd: BrainLaunch.Command
@@ -4488,13 +4827,40 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async { done(nil, Data(), Data(BrainLaunch.notInstalledMessage.utf8), false) }
             return {}
         }
+        var env = RaixisAccount.cliEnvironment(base: ProcessInfo.processInfo.environment)
+        var effectiveStdin = stdin
+        let subcommand = arguments.first ?? ""
+        let isAuthTool = ["whoami", "login", "logout", "recharge-url"].contains(subcommand)
+        let sessionAccount = raixisSessionAccount
+        if isAuthTool && effectiveStdin == nil {
+            let currentSession = readMigratedKeychainAccount(sessionAccount)
+            env[BrainLaunch.keychainOwnerEnv] = "app"
+            env[BrainLaunch.secretsStdinEnv] = "1"
+            effectiveStdin = BrainLaunch.secretsPayload(
+                ownerToken: nil,
+                keys: [:],
+                raixisSession: currentSession,
+                memoryKey: nil
+            )
+        }
         return runProcess(
             executable: cmd.executable,
             arguments: cmd.arguments,
-            environment: RaixisAccount.cliEnvironment(base: ProcessInfo.processInfo.environment),
-            stdin: stdin,
+            environment: env,
+            stdin: effectiveStdin,
             timeout: timeout,
-            done: done
+            done: { code, stdout, stderr, timedOut in
+                var cleanStdout = stdout
+                if isAuthTool {
+                    cleanStdout = consumeAppOwnedSession(from: stdout) { encoded in
+                        _ = KeychainStore.replaceWithAppOwnedACL(encoded, account: sessionAccount)
+                    }
+                    if subcommand == "logout" && code == 0 {
+                        _ = KeychainStore.delete(account: sessionAccount)
+                    }
+                }
+                done(code, cleanStdout, stderr, timedOut)
+            }
         )
     }
 
