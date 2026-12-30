@@ -784,6 +784,13 @@ fn box_edge(i: u32, source: u32, target: u32) -> u64 {
 }
 
 fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
+    if w == 0 || h == 0 || src.width == 0 || src.height == 0 {
+        return Bgra {
+            width: w,
+            height: h,
+            data: vec![0u8; w as usize * h as usize * 4],
+        };
+    }
     if src.width as u64 == 2 * w as u64 && src.height as u64 == 2 * h as u64 {
         return half_size(&src, w, h);
     }
@@ -861,6 +868,9 @@ fn resize(src: Bgra, w: u32, h: u32) -> Bgra {
 /// 24-bit BGR rows (GUID_WICPixelFormat24bppBGR), each padded to 4 bytes.
 /// Returns the stride and the buffer.
 pub fn to_bgr24(src: &Bgra) -> (u32, Vec<u8>) {
+    if src.width == 0 || src.height == 0 {
+        return (0, Vec::new());
+    }
     let stride = (src.width as usize * 3).div_ceil(4) * 4;
     let mut out = vec![0u8; stride * src.height as usize];
     let src_stride = src.width as usize * 4;
@@ -1926,5 +1936,17 @@ mod tests {
                 }
             }
         }
+        // Zero-dimension inputs must never panic in chunks_exact / chunks_exact_mut.
+        let empty = Bgra {
+            width: 0,
+            height: 0,
+            data: Vec::new(),
+        };
+        assert_eq!(to_bgr24(&empty), (0, Vec::new()));
+        let empty_resized = resize(empty, 0, 0);
+        assert_eq!(
+            (empty_resized.width, empty_resized.height, empty_resized.data.len()),
+            (0, 0, 0)
+        );
     }
 }

@@ -657,10 +657,6 @@ impl D3dTileDiffer {
     /// Promote the latest changed GPU evaluation to the committed baseline (VRAM-to-VRAM).
     pub fn commit(&mut self) -> Result<(), GpuTileError> {
         self.check_device_health()?;
-        if let Some(summary) = self.pending_summary.take() {
-            self.baseline_rgb = Some(summary.rgb);
-            self.baseline_luma = Some(summary.luma);
-        }
         if self.pending_tex_valid
             && let Some((tw, th, ptex)) = self.pending_tex.as_ref()
         {
@@ -671,12 +667,17 @@ impl D3dTileDiffer {
                 .as_ref()
                 .is_none_or(|(pw, ph, _, _)| *pw != *tw || *ph != *th);
             if needs_prev {
+                self.prev_tex = None;
                 let (tex, srv) = create_srv_texture(&self.device, *tw, *th, desc.Format)?;
                 self.prev_tex = Some((*tw, *th, tex, srv));
             }
             let (_, _, dst, _) = self.prev_tex.as_ref().unwrap();
             unsafe { self.context.CopyResource(dst, ptex) };
             self.baseline_dims = self.pending_content_dims.take();
+        }
+        if let Some(summary) = self.pending_summary.take() {
+            self.baseline_rgb = Some(summary.rgb);
+            self.baseline_luma = Some(summary.luma);
         }
         self.pending_tex_valid = false;
         self.pending_content_dims = None;

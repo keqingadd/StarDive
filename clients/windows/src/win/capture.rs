@@ -233,6 +233,9 @@ impl D3d {
                 if let Some(cached) = slot.as_ref().filter(|c| c.key == key) {
                     cached.texture.clone()
                 } else {
+                    // Release the previous staging texture before allocating a new one
+                    // to avoid holding two full-frame WDDM allocations simultaneously.
+                    *slot = None;
                     let mut staging_desc = desc;
                     staging_desc.Usage = D3D11_USAGE_STAGING;
                     staging_desc.BindFlags = 0;
