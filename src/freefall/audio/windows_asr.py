@@ -116,7 +116,14 @@ def _download_hosts(hosts=None):
     override = (os.environ.get("FREEFALL_HF_ENDPOINT") or os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
     if override:
         parsed = urlsplit(override)
-        if parsed.scheme == "https" and parsed.netloc and not parsed.username and not parsed.password:
+        if (
+            parsed.scheme == "https"
+            and parsed.netloc
+            and not parsed.username
+            and not parsed.password
+            and not parsed.query
+            and not parsed.fragment
+        ):
             out.append(override)
     for host in DOWNLOAD_HOSTS:
         if host not in out:
@@ -185,12 +192,15 @@ def _fingerprint(spec, root):
     entries = []
     for name, (size, _) in MODELS[spec][1].items():
         path = root / name
-        if not path.is_file():
+        try:
+            if not path.is_file():
+                return None
+            st = path.stat()
+        except OSError:
             return None
-        st = path.stat()
         if st.st_size != size:
             return None
-        entries.append((name, st.st_size, st.st_mtime_ns))
+        entries.append((name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
     return tuple(entries)
 
 
@@ -201,10 +211,10 @@ def _load_cached(spec, root):
         _cached_recognizer = None
         _cached_key = None
         raise ModelError("请先在「模型与语音 → 语音」下载所选千问模型。")
-    key = (spec, str(root), fp)
-    if _cached_recognizer is None or _cached_key != key:
-        import sherpa_onnx as so
+    import sherpa_onnx as so
 
+    key = (spec, str(root), fp, id(so.OfflineRecognizer))
+    if _cached_recognizer is None or _cached_key != key:
         # Free the previous 1-2.4 GB ONNX session before loading the replacement.
         _cached_recognizer = None
         _cached_key = None
@@ -225,8 +235,6 @@ class QwenTranscription:
         self.root = folder(spec)
         if not installed(spec):
             raise ModelError("请先在「模型与语音 → 语音」下载所选千问模型。")
-        self.lock = _cache_lock
-        self.recognizer = None
 
     def _load(self, cancel: threading.Event | None = None):
         if cancel is not None and cancel.is_set():
@@ -234,8 +242,7 @@ class QwenTranscription:
         with _cache_lock:
             if cancel is not None and cancel.is_set():
                 return None
-            self.recognizer = _load_cached(self.spec, self.root)
-            return self.recognizer
+            return _load_cached(self.spec, self.root)
 
     async def warm(self):
         cancel = threading.Event()
@@ -256,7 +263,6 @@ class QwenTranscription:
             if cancel is not None and cancel.is_set():
                 return ""
             recognizer = _load_cached(self.spec, self.root)
-            self.recognizer = recognizer
             if cancel is not None and cancel.is_set():
                 return ""
             stream = recognizer.create_stream()

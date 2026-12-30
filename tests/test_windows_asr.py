@@ -242,3 +242,62 @@ def test_cancelled_during_load_skips_stream_and_decode(monkeypatch, tmp_path):
     asyncio.run(scenario())
     assert len(created) == 1
     assert not streams and not decoded
+
+
+def test_idle_qwen_transcription_does_not_pin_replaced_or_cleared_recognizer(monkeypatch, tmp_path):
+    import gc
+    import weakref
+
+    _install_fake_model(monkeypatch, tmp_path, windows_asr.SMALL)
+    _install_fake_model(monkeypatch, tmp_path, windows_asr.LARGE)
+    refs: list[weakref.ReferenceType] = []
+    alive_during_next_init: list[bool] = []
+
+    class FakeStream:
+        def __init__(self):
+            self.result = types.SimpleNamespace(text="<asr_text>ok")
+
+        def accept_waveform(self, rate, samples):
+            pass
+
+    class FakeRecognizer:
+        @classmethod
+        def from_qwen3_asr(cls, **kwargs):
+            if refs:
+                gc.collect()
+                alive_during_next_init.append(refs[-1]() is not None)
+            inst = cls()
+            refs.append(weakref.ref(inst))
+            return inst
+
+        def create_stream(self):
+            return FakeStream()
+
+        def decode_stream(self, stream):
+            pass
+
+    mod = types.ModuleType("sherpa_onnx")
+    mod.OfflineRecognizer = FakeRecognizer
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", mod)
+    windows_asr._clear_cache()
+
+    idle_small = windows_asr.recognizer(windows_asr.SMALL)
+    pcm = b"\x00\x00" * 1600
+    assert asyncio.run(idle_small.transcribe(pcm, 24000)) == "ok"
+    assert len(refs) == 1
+
+    # Switching models must free the old 1-2.4 GB recognizer before loading the replacement,
+    # even while `idle_small` remains alive.
+    idle_large = windows_asr.recognizer(windows_asr.LARGE)
+    assert asyncio.run(idle_large.transcribe(pcm, 24000)) == "ok"
+    gc.collect()
+    assert alive_during_next_init == [False]
+    assert refs[0]() is None
+
+    windows_asr._clear_cache()
+    gc.collect()
+    assert refs[1]() is None
+
+    # Query/fragment HF_ENDPOINT must also be rejected.
+    monkeypatch.setenv("HF_ENDPOINT", "https://mirror.example/hf?bad=1")
+    assert windows_asr._download_hosts() == windows_asr.DOWNLOAD_HOSTS
