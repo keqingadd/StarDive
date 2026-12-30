@@ -71,7 +71,7 @@ impl TilePixelRect {
 
     #[inline]
     const fn intersects(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-        self.x0 < x1 && self.x1 > x0 && self.y0 < y1 && self.y1 > y0
+        self.x0 < self.x1 && self.y0 < self.y1 && self.x0 < x1 && self.x1 > x0 && self.y0 < y1 && self.y1 > y0
     }
 
     #[inline]
@@ -587,6 +587,7 @@ impl CpuTileDiffer {
         self.baseline_rgb = Some(rgb);
         self.baseline_luma = Some(luma);
         self.pending_dims = None;
+        self.pending_bgra = Vec::new();
         self.pending_summary = None;
     }
 
@@ -604,11 +605,11 @@ impl CpuTileDiffer {
 
     pub fn reset(&mut self) {
         self.baseline_dims = None;
-        self.baseline_bgra.clear();
+        self.baseline_bgra = Vec::new();
         self.baseline_rgb = None;
         self.baseline_luma = None;
         self.pending_dims = None;
-        self.pending_bgra.clear();
+        self.pending_bgra = Vec::new();
         self.pending_summary = None;
     }
 }
@@ -1538,5 +1539,11 @@ mod tests {
             (differ.baseline_bgra.as_ptr(), differ.pending_bgra.as_ptr()),
             (ptrs_before.1, ptrs_before.0)
         );
+        // Empty/inverted rects must never report intersection, and reset() must release buffer memory.
+        assert!(!TilePixelRect::new(50, 50, 50, 50).intersects(0, 0, 100, 100));
+        assert!(!TilePixelRect::new(60, 50, 40, 60).intersects(0, 0, 100, 100));
+        differ.reset();
+        assert_eq!(differ.baseline_bgra.capacity(), 0);
+        assert_eq!(differ.pending_bgra.capacity(), 0);
     }
 }
