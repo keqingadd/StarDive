@@ -107,3 +107,68 @@ def test_speaker_encoder_reuses_extractor_across_instances_and_invalidates_on_ch
     path.unlink()
     with pytest.raises(SpeakerModelUnavailableError):
         SpeakerEncoder(tmp_path).extract_16k(SECOND)
+
+
+def test_idle_encoder_does_not_pin_replaced_or_cleared_extractor(monkeypatch, tmp_path):
+    import gc
+    import weakref
+
+    path = _install_fake_speaker_model(monkeypatch, tmp_path)
+    refs: list[weakref.ReferenceType] = []
+    alive_during_next_init: list[bool] = []
+
+    class FakeConfig:
+        def __init__(self, model, num_threads=2):
+            self.model = model
+            self.num_threads = num_threads
+
+    class FakeStream:
+        def accept_waveform(self, sample_rate, waveform):
+            pass
+
+        def input_finished(self):
+            pass
+
+    class FakeExtractor:
+        def __init__(self, config):
+            if refs:
+                gc.collect()
+                alive_during_next_init.append(refs[-1]() is not None)
+            refs.append(weakref.ref(self))
+
+        def create_stream(self):
+            return FakeStream()
+
+        def is_ready(self, stream):
+            return True
+
+        def compute(self, stream):
+            return OWNER * 2.0
+
+    mod = types.ModuleType("sherpa_onnx")
+    mod.SpeakerEmbeddingExtractorConfig = FakeConfig
+    mod.SpeakerEmbeddingExtractor = FakeExtractor
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", mod)
+    emb._clear_engine_cache()
+
+    idle_encoder = SpeakerEncoder(tmp_path)
+    reused_encoder = SpeakerEncoder(tmp_path)
+    assert idle_encoder.extract_16k(SECOND) is not None
+    assert reused_encoder.extract_16k(SECOND) is not None
+    assert len(refs) == 1
+
+    # Replace file with identical bytes via atomic replace (new inode/mtime).
+    replacement = path.with_suffix(".tmp")
+    replacement.write_bytes(path.read_bytes())
+    st = path.stat()
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    replacement.replace(path)
+
+    assert reused_encoder.extract_16k(SECOND) is not None
+    gc.collect()
+    assert alive_during_next_init == [False], "old extractor must be freed before constructing replacement"
+    assert refs[0]() is None, "idle encoder must not retain old extractor after reload"
+
+    emb._clear_engine_cache()
+    gc.collect()
+    assert refs[1]() is None, "idle encoder must not retain extractor after _clear_engine_cache()"

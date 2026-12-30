@@ -280,13 +280,11 @@ class SpeakerEncoder:
         self.root = root or default_speaker_models_root()
         self._extract = extractor or self._compute
         self._voiced = voiced_samples or self._count_speech
-        self._engine = None
 
     def _compute(self, samples):
         sherpa = _sherpa()
         with _engine_lock:
             engine = _load_cached_extractor(self.root, sherpa)
-            self._engine = engine
             stream = engine.create_stream()
             stream.accept_waveform(sample_rate=RATE, waveform=samples)
             stream.input_finished()
