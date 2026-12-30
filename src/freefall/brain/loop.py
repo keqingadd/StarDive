@@ -2645,6 +2645,9 @@ class Brain:
         elsewhere: bool | None = None
         if acts and moved and acts == self._prev_actions:
             elsewhere = await self._changed_only_elsewhere_async()
+            if self.killswitch.stopped:
+                result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                return True
         return self._after_repeat(changes0, result, changed_only_elsewhere=elsewhere)
 
     def _watch_turn(self) -> None:
@@ -3940,9 +3943,6 @@ class Brain:
                     )
                     if await self._after_repeat_async(changes0, result):
                         break
-                    if self.killswitch.stopped:
-                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
-                        break
                     if turn < self._turn_budget:
                         self._done_summary = None
                         continue
@@ -3976,9 +3976,6 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if await self._after_repeat_async(changes0, result):
                         break
-                    if self.killswitch.stopped:
-                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
-                        break
                     if turn < self._turn_budget:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
@@ -4009,9 +4006,6 @@ class Brain:
                     result.status, result.error = "unverified", "No new evidence of navigation while waiting."
                     break
             if await self._after_repeat_async(changes0, result):
-                break
-            if self.killswitch.stopped:
-                result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
             frame_after = self.ring.newest() if track_state_history else None
             elem_after = None

@@ -64,6 +64,7 @@ def _minimal_brain(frames: list[Frame], quiet_looks: list[tuple[Frame, Frame]]) 
     brain._last_dispatch_client_t = None
     brain._stopping = lambda: False
     brain._frames_held_now = lambda: False
+    brain.killswitch = types.SimpleNamespace(stopped=False, reason="")
     return brain
 
 
@@ -174,3 +175,49 @@ def test_stop_during_final_thumb_bytes_async_returns_stopped_with_reason(monkeyp
     assert result.status == "stopped"
     assert result.summary == "esc twice"
     assert result.stop_detail == ""
+
+
+def test_stop_during_after_repeat_async_wins_over_stuck(monkeypatch):
+    f0 = _make_frame(1, _make_jpeg(320, 180, (250, 20, 20)))
+    f1 = _make_frame(2, _make_jpeg(320, 180, (20, 250, 20)))
+    f2 = _make_frame(3, _make_jpeg(320, 180, (20, 20, 250)))
+    brain = _minimal_brain([f0, f1, f2], [(f0, f1)])
+    # Third attempt skipped: without KillSwitch, _after_repeat would mark status="stuck".
+    brain._repeat_streak = 1
+    brain._repeat_blocked = ["click 200 120"]
+
+    # Control: without stop, real comparison returns True and marks stuck.
+    control = RunResult(status="ok")
+    assert asyncio.run(brain._after_repeat_async(0, control)) is True
+    assert control.status == "stuck"
+
+    # With KillSwitch triggered while awaiting the comparison thread, stopped must win over stuck.
+    brain2 = _minimal_brain([f0, f1, f2], [(f0, f1)])
+    brain2._repeat_streak = 1
+    brain2._repeat_blocked = ["click 200 120"]
+    orig_to_thread = asyncio.to_thread
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated_to_thread(func, /, *args, **kwargs):
+            if getattr(func, "__name__", "") == "_compute_changed_only_elsewhere":
+                started.set()
+                await release.wait()
+            return await orig_to_thread(func, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "to_thread", gated_to_thread)
+        result = RunResult(status="ok")
+        task = asyncio.create_task(brain2._after_repeat_async(0, result))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        brain2.killswitch.stopped = True
+        brain2.killswitch.reason = "esc twice"
+        release.set()
+        assert await task is True
+        return result
+
+    stopped_result = asyncio.run(scenario())
+    assert stopped_result.status == "stopped"
+    assert stopped_result.summary == "esc twice"
+    assert stopped_result.error is None
