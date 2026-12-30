@@ -134,3 +134,43 @@ def test_thumb_bytes_uses_jpeg_draft_within_oscillation_tolerance():
         expected = full.convert("L").resize((32, 18)).tobytes()
     mean_diff = sum(abs(a - b) for a, b in zip(got, expected)) / len(got)
     assert mean_diff < OSCILLATION_DIFF_MAX / 2
+
+
+def test_stop_during_final_thumb_bytes_async_returns_stopped_with_reason(monkeypatch):
+    from test_brain import _live
+
+    brain, _, _, _ = _live("wait 10\n", max_turns=1)
+    brain.cfg.max_turns_hard = 2
+    brain.cfg.early_done_threshold = None
+    jpeg = _make_jpeg(320, 180, (250, 20, 20))
+    frame = _make_frame(1, jpeg)
+    brain.ring.push(frame)
+
+    orig_to_thread = asyncio.to_thread
+    thumb_calls = 0
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated_to_thread(func, /, *args, **kwargs):
+            nonlocal thumb_calls
+            if getattr(func, "__name__", "") == "_thumb_bytes":
+                thumb_calls += 1
+                if thumb_calls == 2:
+                    started.set()
+                    await release.wait()
+            return await orig_to_thread(func, *args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "to_thread", gated_to_thread)
+        task = asyncio.create_task(brain.run("wait briefly"))
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        brain.killswitch.trigger("esc twice")
+        release.set()
+        return await task
+
+    result = asyncio.run(scenario())
+    assert thumb_calls == 2
+    assert result.status == "stopped"
+    assert result.summary == "esc twice"
+    assert result.stop_detail == ""

@@ -2836,8 +2836,9 @@ class Brain:
 
         try:
             with Image.open(BytesIO(frame.jpeg)) as img:
-                img.draft("L", (32, 18))
-                return img.convert("L").resize((32, 18)).tobytes()
+                drafted = img.draft("L", (32, 18))
+                box = drafted[1] if isinstance(drafted, tuple) and len(drafted) == 2 else None
+                return img.convert("L").resize((32, 18), box=box).tobytes()
         except Exception:
             return None
 
@@ -3939,6 +3940,9 @@ class Brain:
                     )
                     if await self._after_repeat_async(changes0, result):
                         break
+                    if self.killswitch.stopped:
+                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                        break
                     if turn < self._turn_budget:
                         self._done_summary = None
                         continue
@@ -3972,6 +3976,9 @@ class Brain:
                     # attempt before a retry, including a skipped last turn.
                     if await self._after_repeat_async(changes0, result):
                         break
+                    if self.killswitch.stopped:
+                        result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                        break
                     if turn < self._turn_budget:
                         self.print(f"not done yet: step_done p={p:.2f} < {self.cfg.done_threshold}, continuing")
                         self.feedback.append(
@@ -4003,6 +4010,9 @@ class Brain:
                     break
             if await self._after_repeat_async(changes0, result):
                 break
+            if self.killswitch.stopped:
+                result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                break
             frame_after = self.ring.newest() if track_state_history else None
             elem_after = None
             app_after = None
@@ -4019,6 +4029,9 @@ class Brain:
                 elem_after = self._element_signature(frame_after, table=table_after)
                 app_after = self._app_window_signature(frame_after)
                 thumb_after = await self._thumb_bytes_async(frame_after)
+                if self.killswitch.stopped:
+                    result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
+                    break
             if early_osc_enabled and turn < self._turn_budget and self._turn_mutated:
                 if self._task_done_count > task_done_before:
                     self._oscillation_streak = 0
