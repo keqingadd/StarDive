@@ -134,3 +134,111 @@ def test_install_falls_back_to_mirror_and_respects_https_hf_endpoint(monkeypatch
     assert windows_asr._download_hosts() == windows_asr.DOWNLOAD_HOSTS
     monkeypatch.setenv("HF_ENDPOINT", "https://mirror.example/hf/")
     assert windows_asr._download_hosts() == ("https://mirror.example/hf", *windows_asr.DOWNLOAD_HOSTS)
+
+
+def test_cancelled_waiter_skips_model_eviction_and_decode(monkeypatch, tmp_path):
+    import threading
+
+    created, decoded = [], []
+    _fake_sherpa(monkeypatch, created)
+    orig_decode_stream = sys.modules["sherpa_onnx"].OfflineRecognizer.decode_stream
+
+    def tracking_decode_stream(self, stream):
+        decoded.append(self)
+        return orig_decode_stream(self, stream)
+
+    monkeypatch.setattr(sys.modules["sherpa_onnx"].OfflineRecognizer, "decode_stream", tracking_decode_stream)
+    _install_fake_model(monkeypatch, tmp_path, windows_asr.SMALL)
+    _install_fake_model(monkeypatch, tmp_path, windows_asr.LARGE)
+    windows_asr._clear_cache()
+
+    pcm = b"\x00\x00" * 1600
+    assert asyncio.run(windows_asr.recognizer(windows_asr.SMALL).transcribe(pcm, 24000)) == "你好"
+    assert len(created) == 1 and len(decoded) == 1
+
+    real_lock = windows_asr._cache_lock
+    b_waiting = threading.Event()
+    b_finished = threading.Event()
+
+    class ObservingLock:
+        def __enter__(self):
+            b_waiting.set()
+            real_lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            real_lock.release()
+            b_finished.set()
+
+    async def scenario():
+        real_lock.acquire()
+        try:
+            monkeypatch.setattr(windows_asr, "_cache_lock", ObservingLock())
+            task = asyncio.create_task(windows_asr.recognizer(windows_asr.LARGE).transcribe(pcm, 24000))
+            assert await asyncio.to_thread(b_waiting.wait, 2.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            real_lock.release()
+        assert await asyncio.to_thread(b_finished.wait, 2.0)
+
+    asyncio.run(scenario())
+    assert len(created) == 1, "cancelled waiter must not evict warm model or load B"
+    assert len(decoded) == 1, "cancelled waiter must not decode"
+    assert windows_asr._cached_key is not None and windows_asr._cached_key[0] == windows_asr.SMALL
+
+
+def test_cancelled_during_load_skips_stream_and_decode(monkeypatch, tmp_path):
+    import threading
+
+    created, streams, decoded = [], [], []
+    _fake_sherpa(monkeypatch, created)
+    rec_cls = sys.modules["sherpa_onnx"].OfflineRecognizer
+    load_entered = threading.Event()
+    allow_load_finish = threading.Event()
+    worker_done = threading.Event()
+    orig_from = rec_cls.from_qwen3_asr
+    orig_create = rec_cls.create_stream
+
+    @classmethod
+    def blocking_from(cls, **kwargs):
+        load_entered.set()
+        assert allow_load_finish.wait(2.0)
+        return orig_from.__func__(cls, **kwargs)
+
+    def tracking_create(self):
+        streams.append(self)
+        return orig_create(self)
+
+    def tracking_decode(self, stream):
+        decoded.append(self)
+
+    monkeypatch.setattr(rec_cls, "from_qwen3_asr", blocking_from)
+    monkeypatch.setattr(rec_cls, "create_stream", tracking_create)
+    monkeypatch.setattr(rec_cls, "decode_stream", tracking_decode)
+    _install_fake_model(monkeypatch, tmp_path, windows_asr.SMALL)
+    windows_asr._clear_cache()
+
+    orig_decode = windows_asr.QwenTranscription._decode
+
+    def wrapped_decode(self, *args, **kwargs):
+        try:
+            return orig_decode(self, *args, **kwargs)
+        finally:
+            worker_done.set()
+
+    monkeypatch.setattr(windows_asr.QwenTranscription, "_decode", wrapped_decode)
+
+    async def scenario():
+        task = asyncio.create_task(windows_asr.recognizer(windows_asr.SMALL).transcribe(b"\x00\x00" * 1600, 24000))
+        assert await asyncio.to_thread(load_entered.wait, 2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        allow_load_finish.set()
+        assert await asyncio.to_thread(worker_done.wait, 2.0)
+
+    asyncio.run(scenario())
+    assert len(created) == 1
+    assert not streams and not decoded

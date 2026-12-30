@@ -228,31 +228,49 @@ class QwenTranscription:
         self.lock = _cache_lock
         self.recognizer = None
 
-    def _load(self):
+    def _load(self, cancel: threading.Event | None = None):
+        if cancel is not None and cancel.is_set():
+            return None
         with _cache_lock:
+            if cancel is not None and cancel.is_set():
+                return None
             self.recognizer = _load_cached(self.spec, self.root)
             return self.recognizer
 
     async def warm(self):
-        await asyncio.to_thread(self._load)
+        cancel = threading.Event()
+        try:
+            await asyncio.to_thread(self._load, cancel)
+        except asyncio.CancelledError:
+            cancel.set()
+            raise
 
-    def _decode(self, pcm, rate):
+    def _decode(self, pcm, rate, cancel: threading.Event | None = None):
         import numpy as np
 
         pcm = pcm[: len(pcm) // 2 * 2]
-        if not pcm:
+        if not pcm or (cancel is not None and cancel.is_set()):
             return ""
         samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768
         with _cache_lock:
+            if cancel is not None and cancel.is_set():
+                return ""
             recognizer = _load_cached(self.spec, self.root)
             self.recognizer = recognizer
+            if cancel is not None and cancel.is_set():
+                return ""
             stream = recognizer.create_stream()
             stream.accept_waveform(rate, samples)
             recognizer.decode_stream(stream)
             return transcript_text(stream.result.text)
 
     async def transcribe(self, pcm, rate):
-        return await asyncio.to_thread(self._decode, pcm, rate)
+        cancel = threading.Event()
+        try:
+            return await asyncio.to_thread(self._decode, pcm, rate, cancel)
+        except asyncio.CancelledError:
+            cancel.set()
+            raise
 
 
 def recognizer(spec, language=""):
